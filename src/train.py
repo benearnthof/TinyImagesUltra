@@ -4,13 +4,15 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from src.model import ImageTransformer, TransformerConfig
-from src.utils.bytedataset import ByteImageDataset
+from model import ImageTransformer, TransformerConfig
+from utils.bytedataset import ByteImageDataset
+from utils.evaluation import evaluate, render_completions
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
 
+    # Training
     parser.add_argument("--overfit", action="store_true")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=10)
@@ -19,6 +21,15 @@ def parse_args():
     parser.add_argument("--log-interval", type=int, default=50)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
+
+    # Evaluation
+    parser.add_argument("--eval", action="store_true")
+    parser.add_argument("--eval-interval", type=int, default=500)
+    parser.add_argument("--eval-batches", type=int, default=10)
+    parser.add_argument("--eval-images", type=int, default=4)
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument("--output-dir", default="outputs/eval")
 
     return parser.parse_args()
 
@@ -53,38 +64,45 @@ def train_step(model, tokens, optimizer, device):
     return loss.item(), accuracy.item(), grad_norm.item()
 
 
-@torch.no_grad()
-def evaluate(model, dataloader, device):
-    model.eval()
+def run_evaluation(
+    model,
+    test_loader,
+    config,
+    args,
+    device,
+    global_step,
+):
+    print(f"\n--- Evaluation at step {global_step} ---")
 
-    total_loss = 0.0
-    total_correct = 0
-    total_tokens = 0
-
-    for tokens, _ in dataloader:
-        tokens = tokens.to(device)
-
-        x = tokens[:, :-1]
-        y = tokens[:, 1:]
-
-        logits = model(x)
-
-        loss = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            y.reshape(-1),
-            reduction="sum",
-        )
-
-        total_loss += loss.item()
-        total_correct += (logits.argmax(dim=-1) == y).sum().item()
-        total_tokens += y.numel()
-
-    model.train()
-
-    return (
-        total_loss / total_tokens,
-        total_correct / total_tokens,
+    test_loss, test_accuracy = evaluate(
+        model=model,
+        dataloader=test_loader,
+        device=device,
+        max_batches=args.eval_batches,
     )
+
+    print(
+        f"Test loss: {test_loss:.4f} | "
+        f"Test accuracy: {test_accuracy:.2%}"
+    )
+
+    # Use the same test images at every evaluation.
+    tokens, _ = next(iter(test_loader))
+
+    path = render_completions(
+        model=model,
+        tokens=tokens,
+        config=config,
+        device=device,
+        step=global_step,
+        output_dir=args.output_dir,
+        num_images=args.eval_images,
+        temperature=args.temperature,
+        top_k=args.top_k,
+    )
+
+    print(f"Saved completions: {path}")
+    print("--- Evaluation complete ---\n")
 
 
 def main():
@@ -112,6 +130,7 @@ def main():
     print(f"Batch size: {args.batch_size}")
     print(f"Learning rate: {args.lr}")
     print(f"Overfit mode: {args.overfit}")
+    print(f"Evaluation: {args.eval}")
     print()
 
     train_dataset = ByteImageDataset(
@@ -119,7 +138,7 @@ def main():
         dataset="cifar10",
         size=32,
         order=config.order,
-        train=True,
+        split="train",
     )
 
     train_loader = DataLoader(
@@ -149,13 +168,13 @@ def main():
 
         return
 
-    # Full CIFAR-10 training.
+    # Held-out test dataset.
     test_dataset = ByteImageDataset(
         root="data",
         dataset="cifar10",
         size=32,
         order=config.order,
-        train=False,
+        split="test",
     )
 
     test_loader = DataLoader(
@@ -169,7 +188,9 @@ def main():
     global_step = 0
 
     for epoch in range(1, args.epochs + 1):
-        for batch_idx, (tokens, _) in enumerate(train_loader, start=1):
+        for batch_idx, (tokens, _) in enumerate(
+            train_loader, start=1
+        ):
             global_step += 1
 
             loss, accuracy, grad_norm = train_step(
@@ -185,15 +206,17 @@ def main():
                     f"Grad norm: {grad_norm:.4f}"
                 )
 
-        test_loss, test_accuracy = evaluate(
-            model, test_loader, device
-        )
+            if args.eval and global_step % args.eval_interval == 0:
+                run_evaluation(
+                    model,
+                    test_loader,
+                    config,
+                    args,
+                    device,
+                    global_step,
+                )
 
-        print(
-            f"\nEpoch {epoch:02d} complete | "
-            f"Test loss: {test_loss:.4f} | "
-            f"Test accuracy: {test_accuracy:.2%}\n"
-        )
+        print(f"\nEpoch {epoch:02d} complete\n")
 
     torch.save(
         {

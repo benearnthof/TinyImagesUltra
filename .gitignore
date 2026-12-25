@@ -7,7 +7,8 @@ __pycache__/
 /data
 /tiny # virtualenv
 .python-version
-
+outputs/
+checkpoint.pt
 
 # C extensions
 *.so
