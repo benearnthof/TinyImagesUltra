@@ -3,6 +3,12 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+# project specific
+/data
+/tiny # virtualenv
+.python-version
+
+
 # C extensions
 *.so
 
