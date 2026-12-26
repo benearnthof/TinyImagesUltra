@@ -231,3 +231,105 @@ def test_serialization_order(order):
 
     assert logits.shape == (2, 48, 256)
     assert torch.isfinite(logits).all()
+
+@torch.no_grad()
+def test_last_token_only(model, tokens):
+    model.eval()
+
+    full = model(tokens)
+
+    last = model(
+        tokens,
+        last_token_only=True,
+    )
+
+    torch.testing.assert_close(
+        full[:, -1:, :],
+        last,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+@torch.no_grad()
+def test_kv_cache_equivalence(model, tokens):
+    model.eval()
+
+    full_logits = model(tokens)
+
+    prefix_len = tokens.shape[1] // 2
+
+    # Prefill.
+    logits, cache = model(
+        tokens[:, :prefix_len],
+        use_cache=True,
+    )
+
+    torch.testing.assert_close(
+        logits,
+        full_logits[:, :prefix_len],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    # Decode the remaining tokens one at a time.
+    for pos in range(prefix_len, tokens.shape[1]):
+        logits, cache = model(
+            tokens[:, pos:pos + 1],
+            kv_cache=cache,
+            use_cache=True,
+        )
+
+        torch.testing.assert_close(
+            logits,
+            full_logits[:, pos:pos + 1],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+        for k, v in cache:
+            assert k.shape[2] == pos + 1
+            assert v.shape[2] == pos + 1
+
+
+@torch.no_grad()
+def test_cached_last_token(model, tokens):
+    model.eval()
+
+    prefix_len = tokens.shape[1] // 2
+
+    _, cache = model(
+        tokens[:, :prefix_len],
+        use_cache=True,
+        last_token_only=True,
+    )
+
+    cached_logits, _ = model(
+        tokens[:, prefix_len:prefix_len + 1],
+        kv_cache=cache,
+        use_cache=True,
+        last_token_only=True,
+    )
+
+    reference = model(
+        tokens[:, :prefix_len + 1],
+        last_token_only=True,
+    )
+
+    torch.testing.assert_close(
+        cached_logits,
+        reference,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+def test_context_limit(model, config):
+    tokens = torch.zeros(
+        1,
+        config.max_seq_len + 1,
+        dtype=torch.long,
+    )
+
+    with pytest.raises(ValueError):
+        model(tokens)

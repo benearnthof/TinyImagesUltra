@@ -1,4 +1,3 @@
-
 from dataclasses import dataclass
 
 import torch
@@ -20,14 +19,14 @@ class TransformerConfig:
 
     dim: int = 256
     n_heads: int = 8
-    n_layers: int = 8
+    n_layers: int = 6
     mlp_ratio: int = 4
 
     dropout: float = 0.0
     order: str = "pixel"
 
     @property
-    def max_seq_len(self) -> int:
+    def max_seq_len(self):
         return self.height * self.width * self.channels
 
 
@@ -37,69 +36,91 @@ class ImageTransformer(nn.Module):
 
         self.config = config
 
-        if config.channels != 3:
-            raise ValueError("Currently only RGB images are supported")
-
-        self.token_embed = nn.Embedding(
+        self.token_embedding = nn.Embedding(
             config.vocab_size,
             config.dim,
         )
 
-        self.position_embed = FactorizedPositionEmbedding(
+        self.position_embedding = FactorizedPositionEmbedding(
             height=config.height,
             width=config.width,
+            channels=config.channels,
             dim=config.dim,
             order=config.order,
         )
-
-        self.embed_dropout = nn.Dropout(config.dropout)
 
         self.blocks = nn.ModuleList([
             TransformerBlock(
                 dim=config.dim,
                 n_heads=config.n_heads,
-                hidden_dim=config.dim * config.mlp_ratio,
                 max_seq_len=config.max_seq_len,
+                mlp_ratio=config.mlp_ratio,
                 dropout=config.dropout,
             )
             for _ in range(config.n_layers)
         ])
 
-        self.norm = nn.LayerNorm(config.dim)
+        self.ln_f = nn.LayerNorm(config.dim)
 
-        self.head = nn.Linear(
+        self.lm_head = nn.Linear(
             config.dim,
             config.vocab_size,
             bias=False,
         )
 
-        self.apply(self._init_weights)
+    def forward(
+        self,
+        tokens,
+        last_token_only=False,
+        kv_cache=None,
+        use_cache=False,
+    ):
+        if tokens.ndim != 2 or tokens.shape[1] == 0:
+            raise ValueError("Expected nonempty tokens of shape [B, T]")
 
-    @staticmethod
-    def _init_weights(module: nn.Module):
-        if isinstance(module, (nn.Linear, nn.Embedding)):
-            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        if kv_cache is not None and not use_cache:
+            raise ValueError("kv_cache requires use_cache=True")
 
-            if isinstance(module, nn.Linear) and module.bias is not None:
-                nn.init.zeros_(module.bias)
+        if kv_cache is not None:
+            if len(kv_cache) != len(self.blocks):
+                raise ValueError("Invalid number of layer caches")
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        B, T = tokens.shape
+            offset = kv_cache[0][0].shape[2]
+        else:
+            offset = 0
 
-        if T > self.config.max_seq_len:
-            raise ValueError(
-                f"Sequence length {T} exceeds "
-                f"maximum {self.config.max_seq_len}"
-            )
+        if offset + tokens.shape[1] > self.config.max_seq_len:
+            raise ValueError("Sequence exceeds maximum context length")
 
-        x = self.token_embed(tokens)
-        x = x + self.position_embed(T)
-        x = self.embed_dropout(x)
+        x = self.token_embedding(tokens)
+        x = x + self.position_embedding(tokens, offset=offset)
 
-        for block in self.blocks:
-            x = block(x)
+        new_cache = []
 
-        x = self.norm(x)
-        logits = self.head(x)
+        for i, block in enumerate(self.blocks):
+            if use_cache:
+                layer_cache = (
+                    kv_cache[i] if kv_cache is not None else None
+                )
+
+                x, layer_cache = block(
+                    x,
+                    kv_cache=layer_cache,
+                    use_cache=True,
+                )
+
+                new_cache.append(layer_cache)
+            else:
+                x = block(x)
+
+        # Only project the final token during generation.
+        if last_token_only:
+            x = x[:, -1:, :]
+
+        x = self.ln_f(x)
+        logits = self.lm_head(x)
+
+        if use_cache:
+            return logits, new_cache
 
         return logits

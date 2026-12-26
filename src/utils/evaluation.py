@@ -1,24 +1,65 @@
 from pathlib import Path
+from itertools import islice
 
 import torch
 import torch.nn.functional as F
+
 from torchvision.utils import save_image, make_grid
 
 
 def tokens_to_images(tokens, config):
-    """Convert pixel-first byte tokens to normalized RGB images."""
+    """Convert serialized byte tokens into RGB images."""
 
-    if config.order != "pixel":
-        raise ValueError("Image rendering currently requires pixel order.")
+    if config.order == "pixel":
+        images = tokens.reshape(
+            -1,
+            config.height,
+            config.width,
+            config.channels,
+        )
 
-    images = tokens.reshape(
-        -1,
-        config.height,
-        config.width,
-        config.channels,
-    )
+        images = images.permute(0, 3, 1, 2)
 
-    return images.permute(0, 3, 1, 2).float() / 255.0
+    elif config.order == "channel":
+        images = tokens.reshape(
+            -1,
+            config.channels,
+            config.height,
+            config.width,
+        )
+
+    else:
+        raise ValueError(f"Unknown order: {config.order}")
+
+    return images.float() / 255.0
+
+
+def sample_token(logits, temperature=1.0, top_k=None):
+    """Sample one token per batch element."""
+
+    if temperature < 0:
+        raise ValueError("Temperature must be nonnegative")
+
+    if temperature == 0:
+        return logits.argmax(dim=-1, keepdim=True)
+
+    logits = logits.float() / temperature
+
+    if top_k is not None:
+        if top_k < 1:
+            raise ValueError("top_k must be positive")
+
+        k = min(top_k, logits.shape[-1])
+        threshold = torch.topk(logits, k).values[:, -1:]
+
+        logits = logits.masked_fill(
+            logits < threshold,
+            float("-inf"),
+        )
+
+    probabilities = F.softmax(logits, dim=-1)
+
+    return torch.multinomial(probabilities, num_samples=1)
 
 
 @torch.inference_mode()
@@ -28,85 +69,120 @@ def generate_completion(
     total_length,
     temperature=1.0,
     top_k=None,
+    use_cache=True,
 ):
-    """Autoregressively generate the remaining image tokens."""
+    """Autoregressively complete an image."""
 
-    if temperature <= 0:
-        raise ValueError("Temperature must be positive.")
+    if prefix.ndim != 2 or prefix.shape[1] == 0:
+        raise ValueError("Expected nonempty prefix of shape [B, T]")
 
-    tokens = prefix
+    if total_length < prefix.shape[1]:
+        raise ValueError("total_length is shorter than prefix")
 
-    while tokens.shape[1] < total_length:
-        logits = model(tokens)[:, -1, :]
+    if total_length > model.config.max_seq_len:
+        raise ValueError("Requested length exceeds image context")
 
-        logits = logits / temperature
+    was_training = model.training
+    model.eval()
 
-        if top_k is not None:
-            k = min(top_k, logits.shape[-1])
-            threshold = torch.topk(logits, k).values[:, -1:]
+    try:
+        B, prefix_len = prefix.shape
 
-            logits = logits.masked_fill(
-                logits < threshold,
-                float("-inf"),
+        # Preallocate output rather than repeatedly concatenating.
+        tokens = prefix.new_empty((B, total_length))
+        tokens[:, :prefix_len] = prefix
+
+        cache = None
+
+        for pos in range(prefix_len, total_length):
+            if use_cache:
+                if cache is None:
+                    # Prefill.
+                    context = tokens[:, :pos]
+                else:
+                    # Decode one token.
+                    context = tokens[:, pos - 1:pos]
+
+                logits, cache = model(
+                    context,
+                    last_token_only=True,
+                    kv_cache=cache,
+                    use_cache=True,
+                )
+
+            else:
+                # Uncached reference implementation.
+                context = tokens[:, :pos]
+
+                # Crop to the maximum supported context.
+                context = context[:, -model.config.max_seq_len:]
+
+                logits = model(
+                    context,
+                    last_token_only=True,
+                )
+
+            next_token = sample_token(
+                logits[:, -1, :],
+                temperature=temperature,
+                top_k=top_k,
             )
 
-        probabilities = F.softmax(logits, dim=-1)
+            tokens[:, pos:pos + 1] = next_token
 
-        next_token = torch.multinomial(
-            probabilities,
-            num_samples=1,
-        )
+        return tokens
 
-        tokens = torch.cat([tokens, next_token], dim=1)
-
-    return tokens
+    finally:
+        model.train(was_training)
 
 
 @torch.inference_mode()
-def evaluate(
-    model,
-    dataloader,
-    device,
-    max_batches,
-):
-    """Evaluate next-token prediction on held-out data."""
+def evaluate(model, dataloader, device, max_batches=10):
+    """Evaluate teacher-forced next-token prediction."""
 
+    if max_batches < 1:
+        raise ValueError("max_batches must be positive")
+
+    was_training = model.training
     model.eval()
 
     total_loss = 0.0
     total_correct = 0
     total_tokens = 0
 
-    for batch_idx, (tokens, _) in enumerate(dataloader):
-        if batch_idx >= max_batches:
-            break
+    try:
+        for tokens, _ in islice(dataloader, max_batches):
+            tokens = tokens.to(device, non_blocking=True)
 
-        tokens = tokens.to(device)
+            x = tokens[:, :-1]
+            y = tokens[:, 1:]
 
-        x = tokens[:, :-1]
-        y = tokens[:, 1:]
+            logits = model(x)
 
-        logits = model(x)
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                y.reshape(-1),
+                reduction="sum",
+            )
 
-        loss = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            y.reshape(-1),
-            reduction="sum",
+            total_loss += loss.item()
+
+            total_correct += (
+                logits.argmax(dim=-1) == y
+            ).sum().item()
+
+            total_tokens += y.numel()
+
+        if total_tokens == 0:
+            raise ValueError("No evaluation batches processed")
+
+        return (
+            total_loss / total_tokens,
+            total_correct / total_tokens,
         )
 
-        total_loss += loss.item()
-        total_correct += (logits.argmax(dim=-1) == y).sum().item()
-        total_tokens += y.numel()
-
-    if total_tokens == 0:
-        raise ValueError("No evaluation batches were processed.")
-
-    model.train()
-
-    return (
-        total_loss / total_tokens,
-        total_correct / total_tokens,
-    )
+    finally:
+        model.train(was_training)
 
 
 @torch.inference_mode()
@@ -120,23 +196,38 @@ def render_completions(
     num_images=4,
     temperature=1.0,
     top_k=None,
+    use_cache=True,
 ):
-    """Save ground truth, masked inputs and generated completions."""
+    """Save ground truth, conditioning and generated images."""
 
-    model.eval()
+    if num_images < 1:
+        raise ValueError("num_images must be positive")
 
     tokens = tokens[:num_images].to(device)
 
-    seq_len = config.height * config.width * config.channels
+    seq_len = config.max_seq_len
+    prefix_len = (config.height // 2) * config.width * config.channels
 
-    prefix_len = (
-        (config.height // 2)
-        * config.width
-        * config.channels
-    )
+    if prefix_len < 1:
+        raise ValueError("Image must have at least two rows")
 
-    # Only the top half is passed to the model.
-    prefix = tokens[:, :prefix_len]
+    # Work in image space so that both serialization orders
+    # correctly condition on the top half.
+    originals = tokens_to_images(tokens, config)
+
+    if config.order == "pixel":
+        prefix = tokens[:, :prefix_len]
+
+    elif config.order == "channel":
+        # A top-half region is not a contiguous prefix in
+        # channel-first serialization.
+        raise ValueError(
+            "Top-half completion requires pixel order. "
+            "Channel order needs a different conditioning scheme."
+        )
+
+    else:
+        raise ValueError(f"Unknown order: {config.order}")
 
     generated = generate_completion(
         model=model,
@@ -144,24 +235,21 @@ def render_completions(
         total_length=seq_len,
         temperature=temperature,
         top_k=top_k,
+        use_cache=use_cache,
     )
 
-    # Black out the bottom half for visualization.
     masked = tokens.clone()
     masked[:, prefix_len:] = 0
 
-    originals = tokens_to_images(tokens, config)
     masked_images = tokens_to_images(masked, config)
     completions = tokens_to_images(generated, config)
 
-    # Each row contains:
-    # ground truth | masked input | generated completion
+    # Each row:
+    # ground truth | conditioning | completion
     comparison = torch.stack(
         [originals, masked_images, completions],
         dim=1,
-    )
-
-    comparison = comparison.flatten(0, 1)
+    ).flatten(0, 1)
 
     grid = make_grid(
         comparison.cpu(),
@@ -175,7 +263,5 @@ def render_completions(
     path = output_dir / f"step_{step:07d}.png"
 
     save_image(grid, path)
-
-    model.train()
 
     return path

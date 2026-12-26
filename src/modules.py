@@ -1,64 +1,62 @@
-
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class FactorizedPositionEmbedding(nn.Module):
-    """Learned row, column and channel embeddings."""
-
     def __init__(
         self,
-        height: int,
-        width: int,
-        dim: int,
-        order: str = "pixel",
+        height,
+        width,
+        channels,
+        dim,
+        order="pixel",
     ):
         super().__init__()
 
         if order not in ("pixel", "channel"):
             raise ValueError(f"Unknown order: {order}")
 
-        self.height = height
-        self.width = width
-        self.order = order
-
-        self.row_embed = nn.Embedding(height, dim)
-        self.col_embed = nn.Embedding(width, dim)
-        self.channel_embed = nn.Embedding(3, dim)
-
-        # Precompute spatial coordinates for each sequence position.
-        positions = torch.arange(height * width * 3)
+        self.row_embedding = nn.Embedding(height, dim)
+        self.col_embedding = nn.Embedding(width, dim)
+        self.channel_embedding = nn.Embedding(channels, dim)
 
         if order == "pixel":
-            channel = positions % 3
-            row = positions // (width * 3)
-            col = (positions // 3) % width
+            row, col, channel = torch.meshgrid(
+                torch.arange(height),
+                torch.arange(width),
+                torch.arange(channels),
+                indexing="ij",
+            )
         else:
-            channel = positions // (height * width)
-            row = (positions // width) % height
-            col = positions % width
+            channel, row, col = torch.meshgrid(
+                torch.arange(channels),
+                torch.arange(height),
+                torch.arange(width),
+                indexing="ij",
+            )
 
-        self.register_buffer("row_ids", row)
-        self.register_buffer("col_ids", col)
-        self.register_buffer("channel_ids", channel)
+        self.register_buffer("rows", row.flatten())
+        self.register_buffer("cols", col.flatten())
+        self.register_buffer("channels", channel.flatten())
 
-    def forward(self, seq_len: int) -> torch.Tensor:
+    def forward(self, tokens, offset=0):
+        end = offset + tokens.shape[1]
+
         return (
-            self.row_embed(self.row_ids[:seq_len])
-            + self.col_embed(self.col_ids[:seq_len])
-            + self.channel_embed(self.channel_ids[:seq_len])
+            self.row_embedding(self.rows[offset:end])
+            + self.col_embedding(self.cols[offset:end])
+            + self.channel_embedding(self.channels[offset:end])
         )
 
 
 class CausalSelfAttention(nn.Module):
-    """Standard multi-head causal self-attention."""
-
     def __init__(
         self,
-        dim: int,
-        n_heads: int,
-        max_seq_len: int,
-        dropout: float = 0.0,
+        dim,
+        n_heads,
+        max_seq_len,
+        dropout=0.0,
     ):
         super().__init__()
 
@@ -67,6 +65,7 @@ class CausalSelfAttention(nn.Module):
 
         self.n_heads = n_heads
         self.head_dim = dim // n_heads
+        self.max_seq_len = max_seq_len
 
         self.qkv = nn.Linear(dim, 3 * dim)
         self.proj = nn.Linear(dim, dim)
@@ -74,52 +73,78 @@ class CausalSelfAttention(nn.Module):
         self.attn_dropout = nn.Dropout(dropout)
         self.resid_dropout = nn.Dropout(dropout)
 
-        # True entries are allowed to attend.
         self.register_buffer(
             "causal_mask",
-            torch.tril(
-                torch.ones(max_seq_len, max_seq_len, dtype=torch.bool)
-            ),
+            torch.tril(torch.ones(
+                max_seq_len,
+                max_seq_len,
+                dtype=torch.bool,
+            )),
             persistent=False,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x, kv_cache=None, use_cache=False):
         B, T, C = x.shape
 
-        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        q, k, v = self.qkv(x).split(C, dim=-1)
 
-        # [B, T, C] -> [B, heads, T, head_dim]
-        q = q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        k = k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        q = q.view(B, T, self.n_heads, self.head_dim)
+        k = k.view(B, T, self.n_heads, self.head_dim)
+        v = v.view(B, T, self.n_heads, self.head_dim)
 
-        # Explicit attention matrix: [B, heads, T, T]
-        scores = (q @ k.transpose(-2, -1)) * self.head_dim**-0.5
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
 
-        scores = scores.masked_fill(
-            ~self.causal_mask[:T, :T],
-            float("-inf"),
-        )
+        past_len = 0
 
-        attn = torch.softmax(scores, dim=-1)
-        attn = self.attn_dropout(attn)
+        if kv_cache is not None:
+            if not use_cache:
+                raise ValueError("kv_cache requires use_cache=True")
 
-        out = attn @ v
+            past_k, past_v = kv_cache
+            past_len = past_k.shape[2]
 
-        # [B, heads, T, head_dim] -> [B, T, C]
+            k = torch.cat((past_k, k), dim=2)
+            v = torch.cat((past_v, v), dim=2)
+
+        total_len = past_len + T
+
+        if total_len > self.max_seq_len:
+            raise ValueError("Attention context exceeds maximum length")
+
+        scores = (
+            q @ k.transpose(-2, -1)
+        ) * (self.head_dim ** -0.5)
+
+        # Query positions must be aligned with their absolute
+        # positions in the cached sequence.
+        mask = self.causal_mask[
+            past_len:total_len,
+            :total_len,
+        ]
+
+        scores = scores.masked_fill(~mask, float("-inf"))
+
+        weights = F.softmax(scores, dim=-1)
+        weights = self.attn_dropout(weights)
+
+        out = weights @ v
         out = out.transpose(1, 2).contiguous().view(B, T, C)
 
-        return self.resid_dropout(self.proj(out))
+        out = self.resid_dropout(self.proj(out))
+
+        if use_cache:
+            return out, (k, v)
+
+        return out
 
 
 class FeedForward(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        hidden_dim: int,
-        dropout: float = 0.0,
-    ):
+    def __init__(self, dim, mlp_ratio=4, dropout=0.0):
         super().__init__()
+
+        hidden_dim = int(dim * mlp_ratio)
 
         self.net = nn.Sequential(
             nn.Linear(dim, hidden_dim),
@@ -128,23 +153,23 @@ class FeedForward(nn.Module):
             nn.Dropout(dropout),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x):
         return self.net(x)
 
 
 class TransformerBlock(nn.Module):
     def __init__(
         self,
-        dim: int,
-        n_heads: int,
-        hidden_dim: int,
-        max_seq_len: int,
-        dropout: float = 0.0,
+        dim,
+        n_heads,
+        max_seq_len,
+        mlp_ratio=4,
+        dropout=0.0,
     ):
         super().__init__()
 
-        self.norm1 = nn.LayerNorm(dim)
-        self.norm2 = nn.LayerNorm(dim)
+        self.ln1 = nn.LayerNorm(dim)
+        self.ln2 = nn.LayerNorm(dim)
 
         self.attn = CausalSelfAttention(
             dim=dim,
@@ -153,13 +178,26 @@ class TransformerBlock(nn.Module):
             dropout=dropout,
         )
 
-        self.ffn = FeedForward(
+        self.mlp = FeedForward(
             dim=dim,
-            hidden_dim=hidden_dim,
+            mlp_ratio=mlp_ratio,
             dropout=dropout,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x))
-        x = x + self.ffn(self.norm2(x))
+    def forward(self, x, kv_cache=None, use_cache=False):
+        if use_cache:
+            attn_out, new_cache = self.attn(
+                self.ln1(x),
+                kv_cache=kv_cache,
+                use_cache=True,
+            )
+        else:
+            attn_out = self.attn(self.ln1(x))
+
+        x = x + attn_out
+        x = x + self.mlp(self.ln2(x))
+
+        if use_cache:
+            return x, new_cache
+
         return x
