@@ -5,11 +5,11 @@ ds = ByteImageDataset(dataset="cifar10", root="/root/TinyImagesUltra/data", down
 
 
 python src/train.py \
-    --batch-size 8 \
+    --batch-size 16 \
     --epochs 100 \
     --eval \
-    --eval-interval 5000 \
-    --eval-batches 20 \
+    --eval-interval 2500 \
+    --eval-batches 50 \
     --eval-images 4 \
     --checkpoint \
-    --checkpoint-interval 5000
+    --checkpoint-interval 2500
