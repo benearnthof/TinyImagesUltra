@@ -31,17 +31,20 @@ python src/train.py --batch-size 16 --benchmark --attention flash --bf16
 python src/train.py --batch-size 16 --epochs 100 --attention flash --bf16
 ```
 
-Benchmark mode uses CIFAR-10 training batches and exits without saving
-checkpoints or evaluating. It includes data loading, transfer, forward,
-backward, gradient clipping and optimizer updates. Defaults: 20 warmup steps
-and 100 timed steps; change with `--benchmark-warmup` and `--benchmark-steps`.
-CUDA is synchronized at timing boundaries. Target tokens/s counts
-batch_size * (sequence_length - 1) per step. Peak allocated and reserved
-CUDA memory are PyTorch allocator statistics since the end of warmup, not
-total device memory. Reserved memory may
-include cached allocations from warmup. Benchmark mode omits accuracy and
-per-step scalar logging; compare all configurations using the same mode.
-For profiling kernel timelines, use a separate profiler run.
+Benchmark mode uses CIFAR-10 training batches and exits without saving checkpoints or evaluating. It includes data loading, transfer, forward, backward, gradient clipping and optimizer updates. Defaults: 20 warmup steps and 100 timed steps. These can be adjusted with `--benchmark-warmup` and `--benchmark-steps`.  
+CUDA is synchronized at timing boundaries. Target tokens/s counts batch_size * (sequence_length - 1) per step. Peak allocated and reserved CUDA memory are PyTorch allocator statistics recorded after the end of warmup. TODO: export flame graphs for visualization. Reserved memory might include cached allocations from warmup. 
+TODO: profiling kernel timelines, use a separate profiler run (later chapter better suited).  
+
+### Benchmark Results
+
+| Attention | Precision | Steps/s | Mean Step (ms) | Target Tokens/s | Peak Allocated (GiB) | Peak Reserved (GiB) | Runtime (s) |
+|-----------|-----------|--------:|---------------:|----------------:|---------------------:|--------------------:|------------:|
+| Manual    | FP32      | 1.078   | 927.36         | 52,985          | 44.674               | 45.582              | 92.736      |
+| SDPA      | BF16      | 15.232  | 65.65          | 748,460         | 2.890                | 3.170               | 6.565       |
+| Flash     | BF16      | 15.328  | 65.24          | 753,174         | 2.890                | 3.170               | 6.524       |
+
+**Benchmark configuration:** Batch size 16, 100 measured steps, 20 warmup steps.
+
 This concludes chapter 1.
 
 ### General Pretraining Techniques
