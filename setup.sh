@@ -19,8 +19,10 @@ export UV_PROJECT_ENVIRONMENT="$(pwd)/tiny"
 echo "Synchronizing dependencies..."
 uv sync
 
+echo "Preparing CIFAR-10 dataset..."
+uv run python src/utils/download_cifar.py
+
 echo "Activate the environment with:"
 echo "source tiny/bin/activate"
-
 
 # export PATH="$HOME/.local/bin:$PATH"
