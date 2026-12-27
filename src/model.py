@@ -18,8 +18,8 @@ class TransformerConfig:
     vocab_size: int = 256
 
     dim: int = 256
-    n_heads: int = 8
-    n_layers: int = 6
+    n_heads: int = 4
+    n_layers: int = 24
     mlp_ratio: int = 4
 
     dropout: float = 0.0

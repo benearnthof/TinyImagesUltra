@@ -27,7 +27,7 @@ BF16 is left as is, using FP32 parameters and optimizer states.
 ```bash
 python src/train.py --batch-size 16 --benchmark --attention manual
 python src/train.py --batch-size 16 --benchmark --attention sdpa --bf16
-python src/train.py --batch-size 16 --benchmark --attention flash --bf16
+python src/train.py --batch-size 32 --benchmark --attention flash --bf16
 python src/train.py --batch-size 16 --epochs 100 --attention flash --bf16
 ```
 
