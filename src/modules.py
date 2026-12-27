@@ -57,12 +57,16 @@ class CausalSelfAttention(nn.Module):
         n_heads,
         max_seq_len,
         dropout=0.0,
+        attention_backend="manual",
     ):
         super().__init__()
 
         if dim % n_heads != 0:
             raise ValueError("dim must be divisible by n_heads")
 
+        if attention_backend not in ("manual", "sdpa", "flash"):
+            raise ValueError("Invalid attention backend")
+        self.attention_backend = attention_backend
         self.n_heads = n_heads
         self.head_dim = dim // n_heads
         self.max_seq_len = max_seq_len
@@ -72,16 +76,6 @@ class CausalSelfAttention(nn.Module):
 
         self.attn_dropout = nn.Dropout(dropout)
         self.resid_dropout = nn.Dropout(dropout)
-
-        self.register_buffer(
-            "causal_mask",
-            torch.tril(torch.ones(
-                max_seq_len,
-                max_seq_len,
-                dtype=torch.bool,
-            )),
-            persistent=False,
-        )
 
     def forward(self, x, kv_cache=None, use_cache=False):
         B, T, C = x.shape
@@ -113,23 +107,41 @@ class CausalSelfAttention(nn.Module):
         if total_len > self.max_seq_len:
             raise ValueError("Attention context exceeds maximum length")
 
-        scores = (
-            q @ k.transpose(-2, -1)
-        ) * (self.head_dim ** -0.5)
+        # SDPA's is_causal mask is upper-left aligned for rectangular
+        # attention. Cached chunks instead need absolute query positions.
+        mask = None
+        if past_len and T > 1:
+            mask = (
+                torch.arange(total_len, device=x.device)[None, :]
+                <= torch.arange(past_len, total_len, device=x.device)[:, None]
+            )
 
-        # Query positions must be aligned with their absolute
-        # positions in the cached sequence.
-        mask = self.causal_mask[
-            past_len:total_len,
-            :total_len,
-        ]
+        if self.attention_backend == "manual":
+            if mask is None and not past_len:
+                mask = torch.ones(T, total_len, device=x.device, dtype=torch.bool).tril()
+            scores = (q @ k.transpose(-2, -1)) * (self.head_dim ** -0.5)
+            if mask is not None:
+                scores = scores.masked_fill(~mask, float("-inf"))
+            weights = self.attn_dropout(F.softmax(scores, dim=-1))
+            out = weights @ v
+        else:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+            from contextlib import nullcontext
 
-        scores = scores.masked_fill(~mask, float("-inf"))
-
-        weights = F.softmax(scores, dim=-1)
-        weights = self.attn_dropout(weights)
-
-        out = weights @ v
+            # Force Flash only for the square, causal training/prefill path.
+            # Cached rectangular attention uses SDPA's automatic dispatch.
+            context = (
+                sdpa_kernel(SDPBackend.FLASH_ATTENTION)
+                if self.attention_backend == "flash" and not past_len
+                else nullcontext()
+            )
+            with context:
+                out = F.scaled_dot_product_attention(
+                    q, k, v,
+                    attn_mask=mask,
+                    dropout_p=self.attn_dropout.p if self.training else 0.0,
+                    is_causal=not past_len,
+                )
         out = out.transpose(1, 2).contiguous().view(B, T, C)
 
         out = self.resid_dropout(self.proj(out))
@@ -165,6 +177,7 @@ class TransformerBlock(nn.Module):
         max_seq_len,
         mlp_ratio=4,
         dropout=0.0,
+        attention_backend="manual",
     ):
         super().__init__()
 
@@ -176,6 +189,7 @@ class TransformerBlock(nn.Module):
             n_heads=n_heads,
             max_seq_len=max_seq_len,
             dropout=dropout,
+            attention_backend=attention_backend,
         )
 
         self.mlp = FeedForward(

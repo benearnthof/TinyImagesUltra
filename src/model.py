@@ -24,6 +24,7 @@ class TransformerConfig:
 
     dropout: float = 0.0
     order: str = "pixel"
+    attention_backend: str = "manual"
 
     @property
     def max_seq_len(self):
@@ -56,6 +57,7 @@ class ImageTransformer(nn.Module):
                 max_seq_len=config.max_seq_len,
                 mlp_ratio=config.mlp_ratio,
                 dropout=config.dropout,
+                attention_backend=config.attention_backend,
             )
             for _ in range(config.n_layers)
         ])

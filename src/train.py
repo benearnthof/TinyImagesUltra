@@ -1,6 +1,7 @@
 import argparse
 import math
 import random
+import time
 
 import torch
 import torch.nn.functional as F
@@ -62,6 +63,14 @@ def parse_args():
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
 
+    parser.add_argument("--attention", choices=("manual", "sdpa", "flash"), default=None,
+                        help="Attention backend; default manual for new runs.")
+    parser.add_argument("--bf16", action="store_true", help="CUDA BF16 autocast.")
+    parser.add_argument("--benchmark", action="store_true",
+                        help="Benchmark real training steps, then exit (no evaluation/checkpoints).")
+    parser.add_argument("--benchmark-warmup", type=int, default=20)
+    parser.add_argument("--benchmark-steps", type=int, default=100)
+
     # Evaluation
     parser.add_argument("--eval", action="store_true")
     parser.add_argument("--eval-interval", type=int, default=500)
@@ -113,14 +122,19 @@ def parse_args():
         "eval_batches",
         "eval_images",
         "checkpoint_interval",
+        "benchmark_steps",
     ):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
 
+    if args.benchmark_warmup < 0 or args.num_workers < 0:
+        parser.error("warmup and num-workers must be nonnegative")
+    if args.benchmark and (args.overfit or args.resume):
+        parser.error("--benchmark cannot be combined with --overfit or --resume")
     return args
 
 
-def train_step(model, tokens, optimizer, device):
+def train_step(model, tokens, optimizer, device, bf16=False, collect_metrics=True):
     tokens = tokens.to(device, non_blocking=True)
 
     x = tokens[:, :-1]
@@ -128,12 +142,12 @@ def train_step(model, tokens, optimizer, device):
 
     optimizer.zero_grad(set_to_none=True)
 
-    logits = model(x)
-
-    loss = F.cross_entropy(
-        logits.reshape(-1, logits.size(-1)),
-        y.reshape(-1),
-    )
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=bf16):
+        logits = model(x)
+        loss = F.cross_entropy(
+            logits.reshape(-1, logits.size(-1)),
+            y.reshape(-1),
+        )
 
     loss.backward()
 
@@ -144,12 +158,58 @@ def train_step(model, tokens, optimizer, device):
 
     optimizer.step()
 
+    if not collect_metrics:
+        return None
+
     with torch.no_grad():
         accuracy = (
             logits.argmax(dim=-1) == y
         ).float().mean()
 
     return loss.item(), accuracy.item(), grad_norm.item()
+
+
+
+def benchmark(model, loader, sampler, optimizer, device, args):
+    """Time end-to-end training, including data loading and host-to-device copies."""
+    epoch = 0
+
+    def batches():
+        nonlocal epoch
+        while True:
+            sampler.set_epoch(epoch)
+            yield from loader
+            epoch += 1
+
+    if len(loader) == 0:
+        raise ValueError("Benchmark requires at least one full batch")
+    iterator = iter(batches())
+    for _ in range(args.benchmark_warmup):
+        tokens, _ = next(iterator)
+        train_step(model, tokens, optimizer, device, args.bf16, collect_metrics=False)
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+    start = time.perf_counter()
+    token_count = 0
+    for _ in range(args.benchmark_steps):
+        tokens, _ = next(iterator)
+        # One target per token except the first byte of each image.
+        token_count += tokens.shape[0] * (tokens.shape[1] - 1)
+        train_step(model, tokens, optimizer, device, args.bf16, collect_metrics=False)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elapsed = time.perf_counter() - start
+    print(f"Benchmark: {args.benchmark_steps} steps in {elapsed:.3f}s "
+          f"(warmup: {args.benchmark_warmup} steps)")
+    print(f"Steps/s: {args.benchmark_steps / elapsed:.3f} | "
+          f"Mean step: {1000 * elapsed / args.benchmark_steps:.2f} ms | "
+          f"Target tokens/s: {token_count / elapsed:,.0f}")
+    if device.type == "cuda":
+        gib = 1024 ** 3
+        print(f"Peak CUDA allocated: {torch.cuda.max_memory_allocated(device) / gib:.3f} GiB | "
+              f"Peak CUDA reserved: {torch.cuda.max_memory_reserved(device) / gib:.3f} GiB")
 
 
 def run_evaluation(
@@ -215,8 +275,15 @@ def main():
             device,
         )
     else:
-        config = TransformerConfig(order="pixel")
+        config = TransformerConfig(order="pixel", attention_backend=args.attention or "manual")
         model = ImageTransformer(config).to(device)
+
+    if args.attention is not None and config.attention_backend != args.attention:
+        raise ValueError("Requested attention backend differs from checkpoint")
+    if args.bf16 and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
+        raise ValueError("--bf16 requires a CUDA device with BF16 support")
+    if config.attention_backend == "flash" and (device.type != "cuda" or not args.bf16):
+        raise ValueError("--attention flash requires CUDA and --bf16")
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -247,6 +314,7 @@ def main():
     print(f"Device: {device}")
     print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
     print(f"Batch size: {args.batch_size}")
+    print(f"Attention: {config.attention_backend} | BF16: {args.bf16}")
     print(f"Learning rate: {optimizer.param_groups[0]['lr']}")
     print(f"Overfit mode: {args.overfit}")
     print(f"Evaluation: {args.eval}")
@@ -279,13 +347,17 @@ def main():
         generator=torch.Generator().manual_seed(args.seed),
     )
 
+    if args.benchmark:
+        benchmark(model, train_loader, sampler, optimizer, device, args)
+        return
+
     # Single-batch sanity check.
     if args.overfit:
         tokens, _ = next(iter(train_loader))
 
         for step in range(1, 51):
             loss, accuracy, grad_norm = train_step(
-                model, tokens, optimizer, device
+                model, tokens, optimizer, device, args.bf16
             )
 
             print(
@@ -349,6 +421,7 @@ def main():
                 tokens,
                 optimizer,
                 device,
+                args.bf16,
             )
 
             last_epoch = epoch
@@ -383,14 +456,15 @@ def main():
                 )
 
             if args.eval and global_step % args.eval_interval == 0:
-                run_evaluation(
-                    model,
-                    test_loader,
-                    config,
-                    args,
-                    device,
-                    global_step,
-                )
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.bf16):
+                    run_evaluation(
+                        model,
+                        test_loader,
+                        config,
+                        args,
+                        device,
+                        global_step,
+                    )
 
         print(f"\nEpoch {epoch:02d} complete\n")
 

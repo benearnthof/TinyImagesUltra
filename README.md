@@ -20,6 +20,30 @@ Here we will also take a cursory look at activation checkpointing/recomputation 
 This section will, like outlined earlier, introduce BF16 training, as FP16 had also been utilized by Child et al. In their paper on Sparse Attention.  
 Our main motivations will be both optimizing throughput to reduce idle time and thus, hopefully, keep cost as low as possible, and also increasing effective batch size as much as possible which will allow us to get away with larger learning rates without negatively influencing convergence behavior. As a last "Freebie" we will also talk about the advantages of Kernel Fusion & torch.compile for additional low-effort high-reward performance improvements.
 
+### Flash Attention & Mixed Precision Training
+The default settings yield vanilla attention, which is of course not ideal and are just kept here for benchmarking & comparison to flash attention. This also means that we are training in FP32 unless specified via `--bf16`. 
+`--attention` can be set to either `spda`, using PyTorch's builtin automatic SDPA dispatch, whereas `flash` uses the FlashAttention backend for causal prefill/training and requires a device supporting `--bf16`. Cached rectangular attention uses automatic dispatch for inference. 
+BF16 is left as is, using FP32 parameters and optimizer states.
+```bash
+python src/train.py --batch-size 16 --benchmark --attention manual
+python src/train.py --batch-size 16 --benchmark --attention sdpa --bf16
+python src/train.py --batch-size 16 --benchmark --attention flash --bf16
+python src/train.py --batch-size 16 --epochs 100 --attention flash --bf16
+```
+
+Benchmark mode uses CIFAR-10 training batches and exits without saving
+checkpoints or evaluating. It includes data loading, transfer, forward,
+backward, gradient clipping and optimizer updates. Defaults: 20 warmup steps
+and 100 timed steps; change with `--benchmark-warmup` and `--benchmark-steps`.
+CUDA is synchronized at timing boundaries. Target tokens/s counts
+batch_size * (sequence_length - 1) per step. Peak allocated and reserved
+CUDA memory are PyTorch allocator statistics since the end of warmup, not
+total device memory. Reserved memory may
+include cached allocations from warmup. Benchmark mode omits accuracy and
+per-step scalar logging; compare all configurations using the same mode.
+For profiling kernel timelines, use a separate profiler run.
+This concludes chapter 1.
+
 ### General Pretraining Techniques
 This section will dissect what is happening during training i.e. the optimization of model parameters. Here we will dive into Learning Rate Scheduling, Gradient Clipping, Gradient Accumulation, weight decay & regularization, optimizing Learning Rate by considering batch sizes, numerical stability and initialization schemes, and a discussion on optimizers (AdamW vs Muon). We will discuss distributed implementation of these optimizers, as well as optimizers for extremely large batch training in later sections.
 
@@ -168,5 +192,3 @@ Only byte values 0..255 are emitted; add BOS/EOS or other special tokens in a
 separate training wrapper. Plotting expects raw byte tokens, not special tokens.
 `plot_samples` accepts one sequence or a [B,L] batch and returns a figure and
 2D axes array; pass `save_path` to save a figure, and close it after logging.  
-
-
