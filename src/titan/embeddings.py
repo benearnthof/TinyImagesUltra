@@ -24,7 +24,7 @@ class FactorizedPositionEmbedding(Module):
         self.channels = config.channels
         self.dim = config.dim
         self.order = config.order
-
+        # let torchtitan handle initialization -> init as empty tensors
         self.row = nn.Parameter(
             torch.empty(config.height, config.dim)
         )

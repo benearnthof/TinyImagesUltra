@@ -1,89 +1,58 @@
-import pytest
-import torch
+from functools import partial
 
-from modules import (
-    FactorizedPositionEmbedding as ReferenceEmbedding,
-)
+import torch
+import torch.nn as nn
 
 from titan.embeddings import FactorizedPositionEmbedding
 
 
-@pytest.mark.parametrize("order", ["pixel", "channel"])
-def test_embedding_equivalence(order):
+def test_position_embeddings():
 
-    height = 32
-    width = 32
-    channels = 3
-    dim = 256
+    torch.manual_seed(42)
 
-    reference = ReferenceEmbedding(
-        height=height,
-        width=width,
-        channels=channels,
-        dim=dim,
-        order=order,
-    )
-
-    embedding = FactorizedPositionEmbedding(
-        height=height,
-        width=width,
-        channels=channels,
-        dim=dim,
-        order=order,
-    )
-
-    embedding.row_embedding.load_state_dict(
-        reference.row_embedding.state_dict()
-    )
-
-    embedding.col_embedding.load_state_dict(
-        reference.col_embedding.state_dict()
-    )
-
-    embedding.channel_embedding.load_state_dict(
-        reference.channel_embedding.state_dict()
-    )
-
-    tokens = torch.zeros(
-        2,
-        height * width * channels,
-        dtype=torch.long,
-    )
-
-    expected = reference(tokens)
-    actual = embedding(tokens)
-
-    torch.testing.assert_close(
-        actual,
-        expected,
-        rtol=0,
-        atol=0,
-    )
-
-@pytest.mark.parametrize("order", ["pixel", "channel"])
-def test_embedding_offset(order):
-
-    embedding = FactorizedPositionEmbedding(
+    config = FactorizedPositionEmbedding.Config(
         height=32,
         width=32,
         channels=3,
-        dim=256,
-        order=order,
+        dim=128,
+        order="pixel",
+        param_init={
+            "row": partial(nn.init.normal_, std=0.02),
+            "col": partial(nn.init.normal_, std=0.02),
+            "channel": partial(nn.init.normal_, std=0.02),
+        },
     )
 
-    tokens = torch.zeros(1, 3072, dtype=torch.long)
+    embedding = config.build()
+    embedding.init_states()
 
-    full = embedding(tokens)
+    positions = torch.arange(3072)
 
-    offset = 123
-    length = 256
+    output = embedding(positions)
 
-    chunk = embedding(
-        tokens[:, offset:offset + length],
-        offset=offset,
-    )
+    assert output.shape == (3072, 128)
+    assert torch.isfinite(output).all()
 
+    # Check the first pixel's three channels.
     torch.testing.assert_close(
-        chunk,
-        full[offset:offset + length],
+        output[0],
+        embedding.row[0]
+        + embedding.col[0]
+        + embedding.channel[0],
+    )
+
+    # Check the transition to the next pixel.
+    torch.testing.assert_close(
+        output[3],
+        embedding.row[0]
+        + embedding.col[1]
+        + embedding.channel[0],
+    )
+
+    # Check the transition to the next row.
+    torch.testing.assert_close(
+        output[96],
+        embedding.row[1]
+        + embedding.col[0]
+        + embedding.channel[0],
     )

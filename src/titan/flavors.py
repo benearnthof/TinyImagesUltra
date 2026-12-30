@@ -34,6 +34,7 @@ from torchtitan.models.common.decoder_sharding import (
 from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.models.llama3.model import Llama3TransformerBlock
 
+from .embeddings import FactorizedPositionEmbedding
 from .model import TinyImagesModel
 
 # adopting the llama3 initialization for now (depthwise init)
@@ -48,6 +49,12 @@ _NORM_INIT = {
 
 _EMBEDDING_INIT = {
     "weight": partial(nn.init.normal_, std=1.0),
+}
+
+_POSITION_INIT = {
+    "row": partial(nn.init.normal_, std=0.02),
+    "col": partial(nn.init.normal_, std=0.02),
+    "channel": partial(nn.init.normal_, std=0.02),
 }
 
 
@@ -160,10 +167,14 @@ def build_model_config(
         vocab_size=vocab_size,
         max_context_length=seq_len,
 
-        height=height,
-        width=width,
-        channels=channels,
-        order=order,
+        position_embeddings=FactorizedPositionEmbedding.Config(
+            height=height,
+            width=width,
+            channels=channels,
+            dim=dim,
+            order=order,
+            param_init=_POSITION_INIT,
+        ),
 
         tok_embeddings=VocabParallelEmbedding.Config(
             num_embeddings=vocab_size,
@@ -272,3 +283,10 @@ def _imagenet64_medium(
         attn_backend=attn_backend,
         parallelism=parallelism,
     )
+
+MODEL_FLAVORS = {
+    "debug": _debugmodel,
+    "cifar10_small": _cifar10_small,
+    "cifar10_medium": _cifar10_medium,
+    "imagenet64_medium": _imagenet64_medium,
+}

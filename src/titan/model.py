@@ -17,46 +17,45 @@ from torchtitan.models.common.decoder import Decoder
 from .embeddings import FactorizedPositionEmbedding
 
 
-class ImageTransformer(Decoder):
+class TinyImagesModel(Decoder):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
-        height: int = 32
-        width: int = 32
-        channels: int = 3
-        order: str = "pixel"
+        position_embeddings: FactorizedPositionEmbedding.Config
 
     def __init__(self, config: Config):
         super().__init__(config)
 
-        self.position_embeddings = FactorizedPositionEmbedding(
-            height=config.height,
-            width=config.width,
-            channels=config.channels,
-            dim=config.dim,
-            order=config.order,
+        self.position_embeddings = (
+            config.position_embeddings.build()
         )
-    # we only need to reimplement the forward pass to support our embeddings
+
     def forward(
         self,
         tokens: torch.Tensor,
         positions: torch.Tensor | None = None,
-        offset: int = 0,
-    ) -> torch.Tensor:
-    # support explicit positions 
+        attention_metadata=None,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
+    ):
+
         if positions is None:
-            positions = torch.arange(
-                offset,
-                offset + tokens.shape[-1],
-                device=tokens.device,
+            positions = (
+                torch.arange(
+                    tokens.numel(),
+                    device=tokens.device,
+                )
+                % self.config.max_context_length
             )
 
-        rows, cols, channels = self.get_coordinates(
-            positions
-        )
+        h = self.tok_embeddings(tokens)
+        h = h + self.position_embeddings(positions)
 
-        return (
-            self.row_embedding(rows)
-            + self.col_embedding(cols)
-            + self.channel_embedding(channels)
+        return self.forward_embeddings(
+            h,
+            positions,
+            attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
         )
