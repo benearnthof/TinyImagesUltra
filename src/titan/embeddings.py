@@ -37,6 +37,7 @@ class FactorizedPositionEmbedding(nn.Module):
         self.row_embedding = nn.Embedding(height, dim)
         self.col_embedding = nn.Embedding(width, dim)
         self.channel_embedding = nn.Embedding(channels, dim)
+        # parameter initialization is handled via config later
 
     def get_coordinates(
         self,
