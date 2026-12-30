@@ -10,36 +10,46 @@ x_0:L-1
 and target
 x_1:L
 respectively
+
+The components we need to provide to correctly integrate with grain are:
+ImageSource
+ImageProcessor
+SingleDatasetConfig
+GrainDataLoader
+
 """
-
-from dataclasses import dataclass
-from typing import TypedDict
-
-import torch
-from torch.utils.data import Dataset
-
+# our own custom dataset for byte-serialized images
 from src.utils.bytedataset import ByteImageDataset
 
+from dataclasses import dataclass
+from typing import Any
 
-class ImageSample(TypedDict):
-    input: torch.Tensor
-    target: torch.Tensor
-    label: int
+import numpy as np
 
+from torchtitan.config import Configurable
+from torchtitan.components.data import (
+    DatasetBuildContext,
+    GrainDataLoader,
+    RandomAccessDataSource,
+    SampleProcessor,
+    SingleDatasetConfig,
+    TextSequence,
+    TextCollator,
+)
 
-@dataclass
-class ImageDatasetConfig:
-    root: str = "./data"
-    dataset: str = "cifar10"
-    split: str = "train"
-    order: str = "pixel"
-    download: bool = True
+import grain.python as grain
 
+class ImageSource(Configurable, RandomAccessDataSource):
 
-class AutoregressiveImageDataset(Dataset):
-    def __init__(self, config: ImageDatasetConfig):
-        self.config = config
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        root: str = "./data"
+        dataset: str = "cifar10"
+        split: str = "train"
+        order: str = "pixel"
+        download: bool = True
 
+    def __init__(self, config: Config):
         self.dataset = ByteImageDataset(
             root=config.root,
             dataset=config.dataset,
@@ -51,66 +61,158 @@ class AutoregressiveImageDataset(Dataset):
     def __len__(self) -> int:
         return len(self.dataset)
 
-    def __getitem__(self, index: int) -> ImageSample:
+    def __getitem__(self, index: int):
         tokens, label = self.dataset[index]
 
-        tokens = torch.as_tensor(tokens, dtype=torch.long)
-        # dictionary makes it easy to extend sample format later
         return {
-            "input": tokens[:-1],
-            "target": tokens[1:],
+            "tokens": np.asarray(tokens, dtype=np.int64),
             "label": int(label),
         }
 
-# model currently expects flattened token sequences
-class ImageCollator:
+
+class ImageProcessor(SampleProcessor):
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(SampleProcessor.Config):
+        pass
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        context: DatasetBuildContext,
+    ):
+        del config, context
+
     def __call__(
         self,
-        samples: list[ImageSample],
-    ) -> dict[str, torch.Tensor]:
+        sample: dict[str, Any],
+        rng: np.random.Generator,
+    ) -> TextSequence:
 
-        inputs = torch.stack([s["input"] for s in samples])
-        targets = torch.stack([s["target"] for s in samples])
+        del rng
 
-        labels = torch.tensor(
-            [s["label"] for s in samples],
-            dtype=torch.long,
+        tokens = sample["tokens"]
+
+        if len(tokens) < 2:
+            raise ValueError("Image must contain at least two tokens")
+        # we return a TextSequence such that we're able to re-use microbatching etc
+        return TextSequence(
+            input_ids=tokens[:-1],
+            labels=tokens[1:],
         )
 
-        batch_size, seq_len = inputs.shape
+# need to extend TextCollator such that we don't end up training on
+# large amounts of padding
+class ImageCollator(TextCollator):
 
-        positions = torch.arange(seq_len).repeat(batch_size)
+    @dataclass(kw_only=True, slots=True)
+    class Config(TextCollator.Config):
+        sequence_length: int
 
-        return {
-            "input": inputs.flatten(),
-            "target": targets.flatten(),
-            "positions": positions,
-            "label": labels,
-        }
+    def __init__(
+        self,
+        config: Config,
+        *,
+        context: DatasetBuildContext,
+    ):
+        super().__init__(config, context=context)
 
-from torch.utils.data import DataLoader
+        self.sequence_length = config.sequence_length
+        self.num_tokens_per_microbatch = (
+            context.num_tokens_per_microbatch
+        )
 
+        if self.sequence_length <= 0:
+            raise ValueError("sequence_length must be positive")
+
+        if self.sequence_length > self.num_tokens_per_microbatch:
+            raise ValueError("Image exceeds microbatch token budget")
+
+    def num_rows_per_microbatch(self) -> int:
+        return (
+            self.num_tokens_per_microbatch
+            // self.sequence_length
+        )
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ImageSpec:
+    height: int
+    width: int
+    channels: int = 3
+    order: str = "pixel"
+
+    @property
+    def num_tokens(self) -> int:
+        return self.height * self.width * self.channels
+
+    @property
+    def sequence_length(self) -> int:
+        return self.num_tokens - 1
+
+CIFAR10 = ImageSpec(
+    height=32,
+    width=32,
+)
+
+IMAGENET64 = ImageSpec(
+    height=64,
+    width=64,
+)
+
+# return grain config object instead of preinstantiated dataloader
 def build_dataloader(
-    config: ImageDatasetConfig,
-    batch_size: int,
-    num_workers: int = 0,
-    shuffle: bool = True,
+    *,
+    spec: ImageSpec = CIFAR10,
+    root: str = "./data",
+    dataset: str = "cifar10",
+    split: str = "train",
+    download: bool = True,
     seed: int = 42,
-) -> DataLoader:
+    shuffle: bool = True,
+    repeat: bool = True,
+) -> GrainDataLoader.Config:
 
-    dataset = AutoregressiveImageDataset(config)
-
-    generator = torch.Generator()
-    generator.manual_seed(seed)
-
-    return DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=shuffle,
-        num_workers=num_workers,
-        collate_fn=ImageCollator(),
-        pin_memory=torch.cuda.is_available(),
-        drop_last=True,
-        generator=generator,
-        persistent_workers=num_workers > 0,
+    image_dataset = SingleDatasetConfig(
+        source=ImageSource.Config(
+            root=root,
+            dataset=dataset,
+            split=split,
+            order=spec.order,
+            download=download,
+        ),
+        processor=ImageProcessor.Config(),
     )
+
+    return GrainDataLoader.Config(
+        dataset=image_dataset,
+        collator=ImageCollator.Config(
+            sequence_length=spec.sequence_length,
+        ),
+        seed=seed,
+        shuffle=shuffle,
+        repeat=repeat,
+        read_options=grain.ReadOptions(
+            num_threads=4,
+            prefetch_buffer_size=32,
+        ),
+        num_prefetch_microbatches=2,
+    )
+
+cifar10_train = build_dataloader(
+    spec=CIFAR10,
+    dataset="cifar10",
+    split="train",
+    download=True,
+)
+
+imagenet64_train = build_dataloader(
+    spec=IMAGENET64,
+    root="./data/imagenet64",
+    dataset="imagenet64",
+    split="train",
+    download=False,
+)
+
+# TODO: investigate correctness w.r.t trainer token budget and padding etc
