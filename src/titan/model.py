@@ -33,19 +33,12 @@ class TinyImagesModel(Decoder):
     def forward(
         self,
         tokens: torch.Tensor,
-        positions: torch.Tensor | None = None,
+        positions: torch.Tensor,
         attention_metadata=None,
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
     ):
-
-        if positions is None:
-            positions = torch.arange(
-                tokens.shape[-1],
-                device=tokens.device,
-            )
-
         h = self.tok_embeddings(tokens)
         h = h + self.position_embeddings(positions)
 

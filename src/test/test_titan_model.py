@@ -1,3 +1,4 @@
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -6,16 +7,22 @@ from torchtitan.config.parallelism import ParallelismConfig
 from titan.flavors import MODEL_FLAVORS
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="FlexAttention backward requires CUDA",
+)
 def test_debug_model():
 
     torch.manual_seed(42)
+
+    device = torch.device("cuda")
 
     config = MODEL_FLAVORS["debug"](
         attn_backend="flex",
         parallelism=ParallelismConfig(),
     )
 
-    model = config.build()
+    model = config.build().to(device)
     model.init_states()
 
     batch_size = 2
@@ -25,9 +32,13 @@ def test_debug_model():
         0,
         config.vocab_size,
         (batch_size, seq_len),
+        device=device,
     )
 
-    positions = torch.arange(seq_len).repeat(batch_size)
+    positions = torch.arange(
+        seq_len,
+        device=device,
+    ).repeat(batch_size)
 
     # TorchTitan uses flattened, packed token sequences.
     tokens = tokens.flatten()
@@ -59,15 +70,19 @@ def test_debug_model():
         0,
         config.vocab_size,
         (batch_size * seq_len,),
+        device=device,
     )
 
     loss = F.cross_entropy(logits, targets)
 
-    loss.backward()
-
     assert torch.isfinite(loss)
 
+    loss.backward()
+
     for name, parameter in model.named_parameters():
+
+        if not parameter.requires_grad:
+            continue
 
         assert parameter.grad is not None, (
             f"Missing gradient: {name}"
@@ -78,6 +93,7 @@ def test_debug_model():
         )
 
     print(f"Loss: {loss.item():.4f}")
+
 
 def test_meta_initialization():
 
