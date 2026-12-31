@@ -30,6 +30,7 @@ from torchtitan.config.configs import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 
 from torchtitan.trainer import Trainer
+from torchtitan.components.loss import CrossEntropyLoss
 
 from .dataset import CIFAR10, ImageSpec, build_dataloader
 from .flavors import MODEL_FLAVORS
@@ -138,6 +139,10 @@ def _build_recipe(
 
         tokenizer=ByteTokenizer.Config(),
 
+        loss=CrossEntropyLoss.Config(
+                global_vocab_size=256,
+            ),
+
         dataloader=dataloader,
 
         parallelism=parallelism,
@@ -206,14 +211,14 @@ def overfit() -> Trainer.Config:
     """
 
     return _build_recipe(
-        flavor="debug",
+        flavor="cifar10_small",
         spec=CIFAR10,
-        batch_size=2,
-        steps=500,
-        lr=1e-3,
+        batch_size=4,
+        steps=5000,
+        lr=3e-4,
         warmup_steps=20,
         weight_decay=0.0,
-        limit=8,
+        limit=4,
     )
 
 # CIFAR-10

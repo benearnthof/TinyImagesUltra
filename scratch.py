@@ -40,9 +40,3 @@ loader = build_dataloader(
     batch_size=4,
     num_workers=4,
 )
-
-# overfit on 8 images
-# uv run torchrun --standalone --nproc_per_node=1 \
-#     -m src.titan.train \
-#     --recipe overfit \
-#     --output-dir ./outputs/overfit
