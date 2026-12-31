@@ -41,12 +41,9 @@ class TinyImagesModel(Decoder):
     ):
 
         if positions is None:
-            positions = (
-                torch.arange(
-                    tokens.numel(),
-                    device=tokens.device,
-                )
-                % self.config.max_context_length
+            positions = torch.arange(
+                tokens.shape[-1],
+                device=tokens.device,
             )
 
         h = self.tok_embeddings(tokens)

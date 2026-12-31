@@ -27,11 +27,11 @@ logger = logging.getLogger(__name__)
 
 
 RECIPES = {
+    "overfit": recipes.overfit,
     "debug": recipes.debug,
     "cifar10_small": recipes.cifar10_small,
     "cifar10_medium": recipes.cifar10_medium,
 }
-
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(

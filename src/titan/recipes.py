@@ -89,6 +89,7 @@ def _build_recipe(
     betas: tuple[float, float] = (0.9, 0.95),
     max_norm: float = 1.0,
     seed: int = 42,
+    limit: int | None = None,
 ) -> Trainer.Config:
 
     if flavor not in MODEL_FLAVORS:
@@ -124,6 +125,7 @@ def _build_recipe(
         seed=seed,
         shuffle=True,
         repeat=True,
+        limit=limit,
     )
 
     # Training
@@ -193,6 +195,25 @@ def debug() -> Trainer.Config:
         steps=100,
         lr=3e-4,
         warmup_steps=10,
+    )
+
+def overfit() -> Trainer.Config:
+    """
+    Overfit eight fixed CIFAR-10 images.
+
+    Intended for verifying the correctness of the model,
+    data pipeline and optimization process.
+    """
+
+    return _build_recipe(
+        flavor="debug",
+        spec=CIFAR10,
+        batch_size=2,
+        steps=500,
+        lr=1e-3,
+        warmup_steps=20,
+        weight_decay=0.0,
+        limit=8,
     )
 
 # CIFAR-10

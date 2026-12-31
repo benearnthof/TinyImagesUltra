@@ -48,6 +48,7 @@ class ImageSource(Configurable, RandomAccessDataSource):
         split: str = "train"
         order: str = "pixel"
         download: bool = True
+        limit: int | None = None
 
     def __init__(self, config: Config):
         self.dataset = ByteImageDataset(
@@ -58,8 +59,17 @@ class ImageSource(Configurable, RandomAccessDataSource):
             download=config.download,
         )
 
+        if config.limit is not None and config.limit < 1:
+            raise ValueError("limit must be positive")
+
+        self.size = (
+            len(self.dataset)
+            if config.limit is None
+            else min(config.limit, len(self.dataset))
+        )
+
     def __len__(self) -> int:
-        return len(self.dataset)
+        return self.size
 
     def __getitem__(self, index: int):
         tokens, label = self.dataset[index]
@@ -172,6 +182,7 @@ def build_dataloader(
     seed: int = 42,
     shuffle: bool = True,
     repeat: bool = True,
+    limit: int | None = None,
 ) -> GrainDataLoader.Config:
 
     image_dataset = SingleDatasetConfig(
@@ -181,6 +192,7 @@ def build_dataloader(
             split=split,
             order=spec.order,
             download=download,
+            limit=limit,
         ),
         processor=ImageProcessor.Config(),
     )
