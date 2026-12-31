@@ -31,6 +31,7 @@ RECIPES = {
     "debug": recipes.debug,
     "cifar10_small": recipes.cifar10_small,
     "cifar10_medium": recipes.cifar10_medium,
+    "cifar10_large": recipes.cifar10_large,
 }
 
 def parse_args() -> argparse.Namespace:

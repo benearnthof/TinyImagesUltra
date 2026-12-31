@@ -25,3 +25,8 @@ uv run torchrun --standalone --nproc_per_node=1 \
     --recipe cifar10_medium \
     --output-dir ./outputs/medium
 
+# large model
+uv run torchrun --standalone --nproc_per_node=1 \
+    -m src.titan.train \
+    --recipe cifar10_large \
+    --output-dir ./outputs/large
