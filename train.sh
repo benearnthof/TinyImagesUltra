@@ -19,7 +19,7 @@ uv run torchrun --standalone --nproc_per_node=1 \
 
 # running the medium model @38M params
 # INFO - Model TinyImagesModel.Config size: 38,057,984 total parameters, 38,057,984 architecturally active parameters
-
+# INFO - step: 240  loss:  4.52165  grad_norm:  0.3821  memory: 11.88GiB(37.90%)  tps: 158,366  tflops: 53.97  mfu: N/A
 uv run torchrun --standalone --nproc_per_node=1 \
     -m src.titan.train \
     --recipe cifar10_medium \

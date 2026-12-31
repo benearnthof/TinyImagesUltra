@@ -250,3 +250,17 @@ def cifar10_medium() -> Trainer.Config:
         lr=3e-4,
         warmup_steps=500,
     )
+
+def cifar10_large() -> Trainer.Config:
+    """
+    Larger CIFAR-10 model under the same optimization regime.
+    """
+
+    return _build_recipe(
+        flavor="cifar10_large",
+        spec=CIFAR10,
+        batch_size=16,
+        steps=10_000,
+        lr=3e-4,
+        warmup_steps=500,
+    )

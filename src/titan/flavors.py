@@ -266,6 +266,23 @@ def _cifar10_medium(
         parallelism=parallelism,
     )
 
+def _cifar10_large(
+    attn_backend: str,
+    *,
+    parallelism: ParallelismConfig,
+) -> TinyImagesModel.Config:
+
+    return build_model_config(
+        dim=512,
+        n_layers=32,
+        n_heads=8,
+        n_kv_heads=4,
+        height=32,
+        width=32,
+        attn_backend=attn_backend,
+        parallelism=parallelism,
+    )
+
 
 def _imagenet64_medium(
     attn_backend: str,
@@ -288,5 +305,6 @@ MODEL_FLAVORS = {
     "debug": _debugmodel,
     "cifar10_small": _cifar10_small,
     "cifar10_medium": _cifar10_medium,
+    "cifar10_large": _cifar10_large,
     "imagenet64_medium": _imagenet64_medium,
 }
