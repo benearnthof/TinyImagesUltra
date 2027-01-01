@@ -1,17 +1,38 @@
 """
 TorchTitan training entry point for TinyImagesUltra.
 
+Single GPU:
+
     torchrun --standalone --nproc_per_node=1 \
         -m src.titan.train --recipe debug
 
-TorchTitan Trainer handles training steps, optimizers, gradient accumulation,
-checkpointing, and distributed execution.
+Replicated data parallelism:
 
-TODO: Doublecheck with slurm
+    torchrun --standalone --nproc_per_node=8 \
+        -m src.titan.train --recipe cifar10_large \
+        --dp-replicate 8 --dp-shard 1
+
+Fully sharded data parallelism:
+
+    torchrun --standalone --nproc_per_node=8 \
+        -m src.titan.train --recipe cifar10_large \
+        --dp-replicate 1 --dp-shard 8
+
+Hybrid sharded data parallelism:
+
+    torchrun --standalone --nproc_per_node=8 \
+        -m src.titan.train --recipe cifar10_large \
+        --dp-replicate 2 --dp-shard 4
+
+TorchTitan handles the training loop, optimizer, gradient
+accumulation, checkpointing and distributed execution.
+
+For now, only single-node data parallelism is supported.
 """
 
 import argparse
 import logging
+import os
 from pathlib import Path
 
 import torch
@@ -63,6 +84,24 @@ def parse_args() -> argparse.Namespace:
         default="./outputs/titan",
     )
 
+    # Data parallelism
+
+    parser.add_argument(
+        "--dp-replicate",
+        type=int,
+        default=1,
+        help="Data-parallel replication degree.",
+    )
+
+    parser.add_argument(
+        "--dp-shard",
+        type=int,
+        default=1,
+        help="Data-parallel sharding degree.",
+    )
+
+    # Checkpointing
+
     parser.add_argument(
         "--checkpoint-interval",
         type=int,
@@ -93,20 +132,58 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def build_config(args: argparse.Namespace) -> Trainer.Config:
-    config = RECIPES[args.recipe]()
+def validate_parallelism(args: argparse.Namespace) -> None:
+    """
+    Validate the single-node data-parallel configuration.
 
-    if args.steps is not None:
-        if args.steps < 1:
-            raise ValueError("steps must be positive")
+    torchrun supplies WORLD_SIZE and LOCAL_WORLD_SIZE through
+    environment variables before the training process starts.
+    """
 
-        config.training.steps = args.steps
+    if args.dp_replicate < 1:
+        raise ValueError("--dp-replicate must be positive")
 
-    config.dump_folder = args.output_dir
+    if args.dp_shard < 1:
+        raise ValueError("--dp-shard must be positive")
 
-    # checkpoint config
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+
+    local_world_size = int(
+        os.environ.get("LOCAL_WORLD_SIZE", str(world_size))
+    )
+
+    if world_size != local_world_size:
+        raise ValueError(
+            "Only single-node training is currently supported. "
+            f"WORLD_SIZE={world_size}, "
+            f"LOCAL_WORLD_SIZE={local_world_size}"
+        )
+
+    dp_degree = args.dp_replicate * args.dp_shard
+
+    if dp_degree != world_size:
+        raise ValueError(
+            "Data-parallel degrees must match WORLD_SIZE. "
+            f"Got {args.dp_replicate} * {args.dp_shard} "
+            f"= {dp_degree}, but WORLD_SIZE={world_size}."
+        )
+
+
+def validate_checkpoint_args(
+    args: argparse.Namespace,
+    checkpoint_dir: Path,
+) -> None:
+    """
+    Validate checkpoint options before initializing TorchTitan.
+
+    This function only reads the filesystem. Checkpoint directory
+    creation is delegated to TorchTitan's checkpoint manager.
+    """
+
     if args.checkpoint_interval < 1:
-        raise ValueError("checkpoint interval must be positive")
+        raise ValueError(
+            "checkpoint interval must be positive"
+        )
 
     if args.keep_checkpoints < 0 or args.keep_checkpoints == 1:
         raise ValueError(
@@ -115,14 +192,15 @@ def build_config(args: argparse.Namespace) -> Trainer.Config:
 
     if args.resume_step is not None:
         if not args.resume:
-            raise ValueError("--resume-step requires --resume")
+            raise ValueError(
+                "--resume-step requires --resume"
+            )
 
         if args.resume_step < 1:
-            raise ValueError("resume step must be positive")
+            raise ValueError(
+                "resume step must be positive"
+            )
 
-    checkpoint_dir = Path(config.dump_folder) / "checkpoint"
-
-    # validate checkpoint dir
     if args.resume:
         if not checkpoint_dir.is_dir():
             raise FileNotFoundError(
@@ -150,9 +228,31 @@ def build_config(args: argparse.Namespace) -> Trainer.Config:
             "Use --resume or choose a different output directory."
         )
 
-    # default checkpoint manager
+
+def build_config(args: argparse.Namespace) -> Trainer.Config:
+    validate_parallelism(args)
+
+    config = RECIPES[args.recipe](
+        dp_replicate=args.dp_replicate,
+        dp_shard=args.dp_shard,
+    )
+
+    if args.steps is not None:
+        if args.steps < 1:
+            raise ValueError("steps must be positive")
+
+        config.training.steps = args.steps
+
+    config.dump_folder = args.output_dir
+
+    checkpoint_dir = Path(config.dump_folder) / "checkpoint"
+
+    validate_checkpoint_args(
+        args=args,
+        checkpoint_dir=checkpoint_dir,
+    )
+
     config.checkpointer = CheckpointManager.Config(
-        # enable=True,
         folder="checkpoint",
         interval=args.checkpoint_interval,
         keep_latest_k=args.keep_checkpoints,
@@ -178,12 +278,40 @@ def main() -> None:
     args = parse_args()
     config = build_config(args)
 
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+
+    dp_degree = args.dp_replicate * args.dp_shard
+
     logger.info("Starting TinyImagesUltra")
     logger.info("Recipe: %s", args.recipe)
     logger.info("Training steps: %d", config.training.steps)
     logger.info("Output directory: %s", config.dump_folder)
-    logger.info("Checkpoint interval: %d", args.checkpoint_interval)
-    logger.info("Checkpoint retention: %d", args.keep_checkpoints)
+
+    logger.info("World size: %d", world_size)
+    logger.info("DP replication degree: %d", args.dp_replicate)
+    logger.info("DP sharding degree: %d", args.dp_shard)
+    logger.info("Total DP degree: %d", dp_degree)
+
+    logger.info(
+        "Tokens per microbatch per DP rank: %d",
+        config.training.num_tokens_per_microbatch_per_dp_rank,
+    )
+
+    logger.info(
+        "Global tokens per microbatch: %d",
+        config.training.num_tokens_per_microbatch_per_dp_rank
+        * dp_degree,
+    )
+
+    logger.info(
+        "Checkpoint interval: %d",
+        args.checkpoint_interval,
+    )
+
+    logger.info(
+        "Checkpoint retention: %d",
+        args.keep_checkpoints,
+    )
 
     if args.resume:
         logger.info(
@@ -204,8 +332,8 @@ def main() -> None:
     trainer: Trainer | None = None
 
     try:
-        # Builds the training engine, model, optimizer,
-        # dataloader and distributed infrastructure.
+        # TorchTitan initializes the model, distributed
+        # infrastructure, dataloaders and optimizer.
         trainer = config.build()
 
         # Delegate the entire training loop to TorchTitan.

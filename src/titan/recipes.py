@@ -10,13 +10,15 @@ A recipe combines:
     - Parallelism
     - Activation rematerialization
 
-All initial recipes use single-GPU training with AdamW.
+Initial distributed experiments are restricted to data parallelism:
+    - Replicated data parallelism
+    - Fully sharded data parallelism
+    - Hybrid sharded data parallelism
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from torchtitan.components.data import GrainDataLoader
 from torchtitan.components.optim import (
     AdamW,
     Optim,
@@ -24,20 +26,22 @@ from torchtitan.components.optim import (
     LRSchedulersContainer,
 )
 from torchtitan.components.tokenizer import BaseTokenizer
-from .validation import ImageValidator
+from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.components.checkpointer import CheckpointManager
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 
 from torchtitan.trainer import Trainer
-from torchtitan.components.loss import CrossEntropyLoss
-from torchtitan.components.checkpointer import CheckpointManager
 
 from .dataset import CIFAR10, ImageSpec, build_dataloader
 from .flavors import MODEL_FLAVORS
+from .validation import ImageValidator
+
 
 # Byte tokenizer
+
 class ByteTokenizer(BaseTokenizer):
     """
     Identity tokenizer for byte-serialized images.
@@ -75,7 +79,43 @@ class ByteTokenizer(BaseTokenizer):
     def get_vocab_size(self) -> int:
         return 256
 
+
+# Parallelism
+
+def build_parallelism_config(
+    *,
+    dp_replicate: int = 1,
+    dp_shard: int = 1,
+) -> ParallelismConfig:
+    """
+    Construct a data-parallel-only configuration.
+
+    The total data-parallel degree is:
+
+        dp_replicate * dp_shard
+
+    All other parallelism dimensions remain disabled.
+    """
+
+    if dp_replicate < 1:
+        raise ValueError("dp_replicate must be positive")
+
+    if dp_shard < 1:
+        raise ValueError("dp_shard must be positive")
+
+    return ParallelismConfig(
+        data_parallel_replicate_degree=dp_replicate,
+        data_parallel_shard_degree=dp_shard,
+        tensor_parallel_degree=1,
+        pipeline_parallel_degree=1,
+        context_parallel_degree=1,
+        expert_parallel_degree=1,
+        enable_sequence_parallel=False,
+    )
+
+
 # Shared recipe builder
+
 def _build_recipe(
     *,
     flavor: str,
@@ -86,7 +126,6 @@ def _build_recipe(
     warmup_steps: int,
     dataset: str = "cifar10",
     root: str = "./data",
-    download: bool = True,
     attn_backend: str = "flex",
     weight_decay: float = 0.1,
     betas: tuple[float, float] = (0.9, 0.95),
@@ -95,11 +134,8 @@ def _build_recipe(
     limit: int | None = None,
     validation_freq: int = 1000,
     validation_steps: int = 20,
-    sample_freq: int = 1000,
-    num_sample_images: int = 4,
-    sample_temperature: float = 1.0,
-    sample_top_k: int | None = 50,
-
+    dp_replicate: int = 1,
+    dp_shard: int = 1,
 ) -> Trainer.Config:
 
     if flavor not in MODEL_FLAVORS:
@@ -108,15 +144,21 @@ def _build_recipe(
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
 
-    # Parallelism
-    parallelism = ParallelismConfig(
-        data_parallel_replicate_degree=1,
-        data_parallel_shard_degree=1,
-        tensor_parallel_degree=1,
-        pipeline_parallel_degree=1,
-        context_parallel_degree=1,
-        expert_parallel_degree=1,
-        enable_sequence_parallel=False,
+    if steps < 1:
+        raise ValueError("steps must be positive")
+
+    if validation_freq < 1:
+        raise ValueError("validation_freq must be positive")
+
+    if validation_steps != -1 and validation_steps < 1:
+        raise ValueError(
+            "validation_steps must be -1 or positive"
+        )
+
+    # Data parallelism
+    parallelism = build_parallelism_config(
+        dp_replicate=dp_replicate,
+        dp_shard=dp_shard,
     )
 
     # Model
@@ -125,41 +167,50 @@ def _build_recipe(
         parallelism=parallelism,
     )
 
-    # Dataset
+    # Training dataset
+    #
+    # Dataset preparation is handled by setup.sh.
+    # Distributed workers must never download the dataset.
     dataloader = build_dataloader(
         spec=spec,
         root=root,
         dataset=dataset,
         split="train",
-        download=download,
+        download=False,
         seed=seed,
         shuffle=True,
         repeat=True,
         limit=limit,
     )
-    
+
     # Validation dataset
     validation_dataloader = build_dataloader(
         spec=spec,
         root=root,
         dataset=dataset,
         split="test",
-        download=download,
+        download=False,
         seed=seed,
         shuffle=False,
         repeat=validation_steps != -1,
     )
 
-    # TT Checkpoint Manager
-    checkpointer=CheckpointManager.Config(
+    # Checkpoint manager
+    checkpointer = CheckpointManager.Config(
         folder="checkpoint",
         interval=5000,
         keep_latest_k=3,
         last_save_model_only=False,
         async_mode="disabled",
-    ),
+    )
 
-    # Training
+    # The batch size is defined per data-parallel rank.
+    #
+    # Global batch size:
+    #
+    #     batch_size * dp_replicate * dp_shard
+    #
+    # This assumes no additional gradient accumulation.
     num_tokens_per_microbatch = (
         batch_size * spec.sequence_length
     )
@@ -170,8 +221,8 @@ def _build_recipe(
         tokenizer=ByteTokenizer.Config(),
 
         loss=CrossEntropyLoss.Config(
-                global_vocab_size=256,
-            ),
+            global_vocab_size=256,
+        ),
 
         dataloader=dataloader,
 
@@ -179,21 +230,11 @@ def _build_recipe(
             freq=validation_freq,
             steps=validation_steps,
             dataloader=validation_dataloader,
-
-            image_spec=spec,
-            root=root,
-            dataset=dataset,
-            split="test",
-            download=download,
-
-            num_images=num_sample_images,
-            sample_freq=sample_freq,
-            temperature=sample_temperature,
-            top_k=sample_top_k,
-            sample_dir="./outputs/titan/samples",
         ),
 
         parallelism=parallelism,
+
+        checkpointer=checkpointer,
 
         training=TrainingConfig(
             steps=steps,
@@ -235,8 +276,14 @@ def _build_recipe(
         activation_remat=None,
     )
 
+
 # Debug
-def debug() -> Trainer.Config:
+
+def debug(
+    *,
+    dp_replicate: int = 1,
+    dp_shard: int = 1,
+) -> Trainer.Config:
     """
     Small model for integration testing and debugging.
     """
@@ -248,11 +295,18 @@ def debug() -> Trainer.Config:
         steps=100,
         lr=3e-4,
         warmup_steps=10,
+        dp_replicate=dp_replicate,
+        dp_shard=dp_shard,
     )
 
-def overfit() -> Trainer.Config:
+
+def overfit(
+    *,
+    dp_replicate: int = 1,
+    dp_shard: int = 1,
+) -> Trainer.Config:
     """
-    Overfit eight fixed CIFAR-10 images.
+    Overfit four fixed CIFAR-10 images.
 
     Intended for verifying the correctness of the model,
     data pipeline and optimization process.
@@ -267,10 +321,18 @@ def overfit() -> Trainer.Config:
         warmup_steps=20,
         weight_decay=0.0,
         limit=4,
+        dp_replicate=dp_replicate,
+        dp_shard=dp_shard,
     )
 
+
 # CIFAR-10
-def cifar10_small() -> Trainer.Config:
+
+def cifar10_small(
+    *,
+    dp_replicate: int = 1,
+    dp_shard: int = 1,
+) -> Trainer.Config:
     """
     Initial CIFAR-10 training baseline.
     """
@@ -282,10 +344,16 @@ def cifar10_small() -> Trainer.Config:
         steps=10_000,
         lr=3e-4,
         warmup_steps=500,
+        dp_replicate=dp_replicate,
+        dp_shard=dp_shard,
     )
 
 
-def cifar10_medium() -> Trainer.Config:
+def cifar10_medium(
+    *,
+    dp_replicate: int = 1,
+    dp_shard: int = 1,
+) -> Trainer.Config:
     """
     Larger CIFAR-10 model under the same optimization regime.
     """
@@ -297,9 +365,16 @@ def cifar10_medium() -> Trainer.Config:
         steps=10_000,
         lr=3e-4,
         warmup_steps=500,
+        dp_replicate=dp_replicate,
+        dp_shard=dp_shard,
     )
 
-def cifar10_large() -> Trainer.Config:
+
+def cifar10_large(
+    *,
+    dp_replicate: int = 1,
+    dp_shard: int = 1,
+) -> Trainer.Config:
     """
     Larger CIFAR-10 model under the same optimization regime.
     """
@@ -311,4 +386,6 @@ def cifar10_large() -> Trainer.Config:
         steps=10_000,
         lr=3e-4,
         warmup_steps=500,
+        dp_replicate=dp_replicate,
+        dp_shard=dp_shard,
     )
