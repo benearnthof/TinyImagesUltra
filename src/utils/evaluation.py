@@ -184,59 +184,37 @@ def evaluate(model, dataloader, device, max_batches=10):
     finally:
         model.train(was_training)
 
-
+# TorchTitan extension of render_completions
 @torch.inference_mode()
-def render_completions(
-    model,
+def save_completion_grid(
     tokens,
+    generated,
     config,
-    device,
     step,
     output_dir="outputs/eval",
-    num_images=4,
-    temperature=1.0,
-    top_k=None,
-    use_cache=True,
 ):
     """Save ground truth, conditioning and generated images."""
 
-    if num_images < 1:
-        raise ValueError("num_images must be positive")
+    if tokens.shape != generated.shape:
+        raise ValueError(
+            "Original and generated tokens must have the same shape"
+        )
 
-    tokens = tokens[:num_images].to(device)
+    if config.order != "pixel":
+        raise ValueError(
+            "Top-half completion requires pixel order."
+        )
 
-    seq_len = config.max_seq_len
-    prefix_len = (config.height // 2) * config.width * config.channels
+    prefix_len = (
+        (config.height // 2)
+        * config.width
+        * config.channels
+    )
 
     if prefix_len < 1:
         raise ValueError("Image must have at least two rows")
 
-    # Work in image space so that both serialization orders
-    # correctly condition on the top half.
     originals = tokens_to_images(tokens, config)
-
-    if config.order == "pixel":
-        prefix = tokens[:, :prefix_len]
-
-    elif config.order == "channel":
-        # A top-half region is not a contiguous prefix in
-        # channel-first serialization.
-        raise ValueError(
-            "Top-half completion requires pixel order. "
-            "Channel order needs a different conditioning scheme."
-        )
-
-    else:
-        raise ValueError(f"Unknown order: {config.order}")
-
-    generated = generate_completion(
-        model=model,
-        prefix=prefix,
-        total_length=seq_len,
-        temperature=temperature,
-        top_k=top_k,
-        use_cache=use_cache,
-    )
 
     masked = tokens.clone()
     masked[:, prefix_len:] = 0
@@ -265,3 +243,57 @@ def render_completions(
     save_image(grid, path)
 
     return path
+
+
+@torch.inference_mode()
+def render_completions(
+    model,
+    tokens,
+    config,
+    device,
+    step,
+    output_dir="outputs/eval",
+    num_images=4,
+    temperature=1.0,
+    top_k=None,
+    use_cache=True,
+):
+    """Generate and save image completions."""
+
+    if num_images < 1:
+        raise ValueError("num_images must be positive")
+
+    if config.order != "pixel":
+        raise ValueError(
+            "Top-half completion requires pixel order."
+        )
+
+    tokens = tokens[:num_images].to(device)
+
+    prefix_len = (
+        (config.height // 2)
+        * config.width
+        * config.channels
+    )
+
+    if prefix_len < 1:
+        raise ValueError("Image must have at least two rows")
+
+    prefix = tokens[:, :prefix_len]
+
+    generated = generate_completion(
+        model=model,
+        prefix=prefix,
+        total_length=config.max_seq_len,
+        temperature=temperature,
+        top_k=top_k,
+        use_cache=use_cache,
+    )
+
+    return save_completion_grid(
+        tokens=tokens,
+        generated=generated,
+        config=config,
+        step=step,
+        output_dir=output_dir,
+    )

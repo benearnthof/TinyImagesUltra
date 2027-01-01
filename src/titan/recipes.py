@@ -24,7 +24,7 @@ from torchtitan.components.optim import (
     LRSchedulersContainer,
 )
 from torchtitan.components.tokenizer import BaseTokenizer
-from torchtitan.components.validator import Validator
+from .validation import ImageValidator
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import TrainingConfig
@@ -32,6 +32,7 @@ from torchtitan.config.parallelism import ParallelismConfig
 
 from torchtitan.trainer import Trainer
 from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.components.checkpointer import CheckpointManager
 
 from .dataset import CIFAR10, ImageSpec, build_dataloader
 from .flavors import MODEL_FLAVORS
@@ -94,6 +95,11 @@ def _build_recipe(
     limit: int | None = None,
     validation_freq: int = 1000,
     validation_steps: int = 20,
+    sample_freq: int = 1000,
+    num_sample_images: int = 4,
+    sample_temperature: float = 1.0,
+    sample_top_k: int | None = 50,
+
 ) -> Trainer.Config:
 
     if flavor not in MODEL_FLAVORS:
@@ -144,6 +150,15 @@ def _build_recipe(
         repeat=validation_steps != -1,
     )
 
+    # TT Checkpoint Manager
+    checkpointer=CheckpointManager.Config(
+        folder="checkpoint",
+        interval=5000,
+        keep_latest_k=3,
+        last_save_model_only=False,
+        async_mode="disabled",
+    ),
+
     # Training
     num_tokens_per_microbatch = (
         batch_size * spec.sequence_length
@@ -160,10 +175,22 @@ def _build_recipe(
 
         dataloader=dataloader,
 
-        validator=Validator.Config(
+        validator=ImageValidator.Config(
             freq=validation_freq,
             steps=validation_steps,
             dataloader=validation_dataloader,
+
+            image_spec=spec,
+            root=root,
+            dataset=dataset,
+            split="test",
+            download=download,
+
+            num_images=num_sample_images,
+            sample_freq=sample_freq,
+            temperature=sample_temperature,
+            top_k=sample_top_k,
+            sample_dir="./outputs/titan/samples",
         ),
 
         parallelism=parallelism,

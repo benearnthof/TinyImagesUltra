@@ -33,3 +33,14 @@ uv run torchrun --standalone --nproc_per_node=1 \
     -m src.titan.train \
     --recipe cifar10_large \
     --output-dir ./outputs/large
+
+
+# checkpointing and sampling during validation now works
+uv run torchrun --standalone --nproc_per_node=1 \
+    -m src.titan.train \
+    --recipe cifar10_medium \
+    --steps 1000 \
+    --output-dir ./outputs/checkpoint_test \
+    --checkpoint-interval 100 \
+    --resume \
+    --resume-step 500
