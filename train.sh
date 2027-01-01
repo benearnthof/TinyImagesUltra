@@ -44,3 +44,20 @@ uv run torchrun --standalone --nproc_per_node=1 \
     --checkpoint-interval 100 \
     --resume \
     --resume-step 500
+
+# Data Parallel training on a single node
+# Replicated DP
+torchrun --standalone --nproc_per_node=2 \
+    -m src.titan.train \
+    --recipe cifar10_medium \
+    --dp-replicate 2 \
+    --dp-shard 1 \
+    --output-dir outputs/debug_dp2
+
+# FSDP
+torchrun --standalone --nproc_per_node=2 \
+    -m src.titan.train \
+    --recipe cifar10_medium \
+    --dp-replicate 1 \
+    --dp-shard 2 \
+    --output-dir outputs/debug_fsdp2
