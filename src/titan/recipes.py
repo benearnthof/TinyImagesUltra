@@ -24,6 +24,7 @@ from torchtitan.components.optim import (
     LRSchedulersContainer,
 )
 from torchtitan.components.tokenizer import BaseTokenizer
+from torchtitan.components.validator import Validator
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import TrainingConfig
@@ -91,6 +92,8 @@ def _build_recipe(
     max_norm: float = 1.0,
     seed: int = 42,
     limit: int | None = None,
+    validation_freq: int = 1000,
+    validation_steps: int = 20,
 ) -> Trainer.Config:
 
     if flavor not in MODEL_FLAVORS:
@@ -128,6 +131,18 @@ def _build_recipe(
         repeat=True,
         limit=limit,
     )
+    
+    # Validation dataset
+    validation_dataloader = build_dataloader(
+        spec=spec,
+        root=root,
+        dataset=dataset,
+        split="test",
+        download=download,
+        seed=seed,
+        shuffle=False,
+        repeat=validation_steps != -1,
+    )
 
     # Training
     num_tokens_per_microbatch = (
@@ -144,6 +159,12 @@ def _build_recipe(
             ),
 
         dataloader=dataloader,
+
+        validator=Validator.Config(
+            freq=validation_freq,
+            steps=validation_steps,
+            dataloader=validation_dataloader,
+        ),
 
         parallelism=parallelism,
 
