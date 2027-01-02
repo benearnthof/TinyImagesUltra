@@ -29,6 +29,7 @@ from torchtitan.models.common.decoder_sharding import (
     lm_head_sharding_config,
     norm_sharding_config,
     token_embedding_sharding_config,
+    replicated_state_sharding_config,
 )
 
 from torchtitan.models.common.param_init import depth_scaled_std
@@ -174,6 +175,13 @@ def build_model_config(
             dim=dim,
             order=order,
             param_init=_POSITION_INIT,
+            # name: dense_param_placement(tp=spmd.R)
+            # https://github.com/pytorch/torchtitan/blob/eb8fe12d034994add0e9d53be8de28ece2d914a6/torchtitan/models/common/decoder_sharding.py#L239
+            sharding_config=replicated_state_sharding_config(
+                "row",
+                "col",
+                "channel",
+            ),
         ),
 
         tok_embeddings=VocabParallelEmbedding.Config(
